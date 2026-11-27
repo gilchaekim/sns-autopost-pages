@@ -1,0 +1,108 @@
+# 예약 게시 + 댓글 수집 + 승인된 답글 전송 + 관리 화면 배포
+# 공개 저장소라 Actions 가 무료·무제한이에요. 코드와 글·댓글 데이터는 비공개 저장소에 있고 BOT_TOKEN 으로 읽고 써요.
+# 이 로그는 누구나 볼 수 있어서, 스크립트는 글 내용·댓글·사용자명을 로그에 찍지 않아요.
+name: autopost
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'all | publish-due | poll-comments | send-replies | deploy-ui'
+        default: all
+
+concurrency:
+  group: autopost
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TASK: ${{ inputs.task || 'all' }}
+  DATA_REPO: ${{ vars.DATA_REPO || format('{0}/sns-autopost', github.repository_owner) }}
+  PAGES_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 공개 저장소 체크아웃 (화면·이미지)
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.BOT_TOKEN }}
+          path: pages
+
+      - name: 비공개 저장소 체크아웃 (코드·데이터)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.BOT_TOKEN }}
+          path: app
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: git 사용자 설정
+        run: |
+          git config --global user.name "sns-autopost-bot"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 화면 코드가 바뀌었는지 확인
+        id: ui
+        run: |
+          v=$(git -C app ls-tree HEAD ui src/core package.json package-lock.json vite.config.ts | sha1sum | cut -c1-12)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$v" != "$(cat pages/ui-version.txt 2>/dev/null)" ] || [ "$TASK" = deploy-ui ]; then echo "build=1" >> "$GITHUB_OUTPUT"; fi
+
+      - name: 설치
+        working-directory: app
+        run: |
+          if [ "${{ steps.ui.outputs.build }}" = "1" ]; then npm ci --no-audit --no-fund; else npm ci --omit=dev --no-audit --no-fund; fi
+
+      - name: 화면 빌드·배포
+        if: steps.ui.outputs.build == '1'
+        working-directory: app
+        env:
+          VITE_DATA_REPO: ${{ env.DATA_REPO }}
+          VITE_WORKFLOW_REPO: ${{ github.repository }}
+        run: |
+          npm test --silent
+          npm run build --silent
+          rsync -a --delete --exclude '.git' --exclude '.github' --exclude 'media' --exclude 'README.md' --exclude 'keepalive.txt' --exclude 'ui-version.txt' dist/ ../pages/
+          cd ../pages
+          touch .nojekyll
+          echo "${{ steps.ui.outputs.version }}" > ui-version.txt
+          git add -A
+          git diff --cached --quiet || git commit -q -m "ui: ${{ steps.ui.outputs.version }}"
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep $((i * 3)); done
+
+      - name: 실행
+        if: env.TASK != 'deploy-ui'
+        working-directory: app
+        run: npx tsx scripts/cli.ts "$TASK"
+        env:
+          PAGES_DIR: ${{ github.workspace }}/pages
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+      - name: 결과 저장 (비공개 저장소 data/)
+        if: always() && env.TASK != 'deploy-ui'
+        working-directory: app
+        run: |
+          git add data
+          if git diff --cached --quiet; then echo "변경 없음"; exit 0; fi
+          git commit -q -m "bot: $TASK"
+          for i in 1 2 3 4; do
+            git pull -q --rebase -X theirs && git push -q && exit 0
+            sleep $((i * 3))
+          done
+          exit 1

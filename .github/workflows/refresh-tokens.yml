@@ -1,0 +1,55 @@
+# 메타 장기 토큰(60일) 자동 연장. 매달 1일·15일에 실행하고 새 토큰을 이 저장소 Secrets 에 다시 저장해요.
+# 쓰레드 토큰이 단기(1시간) 토큰이면 THREADS_APP_SECRET 으로 장기 토큰으로 바꿔 저장해요. 처음 설정 직후 한 번 수동 실행하세요.
+# 공개 저장소의 예약 실행은 60일 동안 커밋이 없으면 꺼지므로, 여기서 keepalive 커밋도 남겨요.
+name: refresh-tokens
+
+on:
+  schedule:
+    - cron: '0 18 1,15 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DATA_REPO: ${{ vars.DATA_REPO || format('{0}/sns-autopost', github.repository_owner) }}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.BOT_TOKEN }}
+          path: pages
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.BOT_TOKEN }}
+          path: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --omit=dev --no-audit --no-fund
+        working-directory: app
+      - name: 토큰 갱신
+        working-directory: app
+        run: npx tsx scripts/cli.ts refresh-tokens
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          THREADS_APP_SECRET: ${{ secrets.THREADS_APP_SECRET }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      - name: keepalive
+        if: always()
+        working-directory: pages
+        run: |
+          git config user.name "sns-autopost-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          date -u +%Y-%m-%dT%H:%MZ > keepalive.txt
+          git add keepalive.txt
+          git commit -q -m "keepalive" && git push -q || true
